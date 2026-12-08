@@ -60,7 +60,9 @@ Do not use `VLLM_USE_PRECOMPILED=1 pip install -e .` without
 
 ```bash
 cd ~/vllm
+mkdir -p /tmp/smoke
 benchmarks/rl_sessions/serve.sh ~/best.pt /tmp/smoke > /tmp/smoke/server.log 2>&1 &
+until curl -sf localhost:8000/health > /dev/null; do sleep 10; done   # first start JIT-compiles FlashInfer: minutes
 grep -m1 -E "FlashInfer|FLASHINFER" /tmp/smoke/server.log   # the attention backend
 grep -m1 "RLScheduler: policy" /tmp/smoke/server.log         # policy + 28318 usable KV blocks
 python benchmarks/rl_sessions/replay_sessions.py \
