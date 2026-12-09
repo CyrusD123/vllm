@@ -39,6 +39,8 @@ filler, as the trace has no id for them.
 python3.12 -m venv ~/venv && source ~/venv/bin/activate
 pip install -U pip
 pip install vllm==0.10.2 flashinfer-python==0.3.1 aiohttp pandas
+# 0.10.2 has no upper bound on transformers; 5.x breaks it. Pin the 4.56 line it shipped with.
+pip install "transformers==4.56.1" && pip uninstall -y kernels; pip check
 # 2. This fork's branch (push it, or rsync the checkout) and its RL files
 #    copied over the installed package. Pure Python: no build.
 git clone -b rl-scheduler git@github.com:CyrusD123/vllm.git ~/vllm
@@ -125,7 +127,9 @@ with the simulator, copy Frontier's
 ## Tests
 
 ```bash
-FRONTIER_RL_CHECKPOINT=~/best.pt pytest tests/v1/core/test_rl_scheduler.py
+# from outside the checkout, so the installed (compiled) vllm is imported, not the source tree
+mkdir -p ~/rltest && cp tests/v1/core/test_rl_scheduler.py ~/rltest/ && cd ~/rltest
+FRONTIER_RL_CHECKPOINT=~/best.pt pytest test_rl_scheduler.py -p no:cacheprovider && cd -
 python tools/sync_frontier_rl.py --frontier ../Frontier --check
 ```
 
