@@ -264,7 +264,22 @@ class Scheduler(SchedulerInterface):
                         )
                         self.running.remove(preempted_req)
                         if preempted_req in scheduled_running_reqs:
+                            # Already scheduled earlier in this step: take
+                            # back its tokens and blocks, or they stay in the
+                            # output and advance num_computed_tokens of a
+                            # request whose blocks were just freed (0.10.2
+                            # left them; Frontier's
+                            # _rollback_current_iteration_preempted_requests
+                            # refunds them). req_index is left as is, as in
+                            # 0.10.2 and Frontier.
                             scheduled_running_reqs.remove(preempted_req)
+                            token_budget += num_scheduled_tokens.pop(
+                                preempted_req.request_id)
+                            req_to_new_blocks.pop(preempted_req.request_id)
+                            scheduled_spec_decode_tokens.pop(
+                                preempted_req.request_id, None)
+                            scheduled_encoder_inputs.pop(
+                                preempted_req.request_id, None)
                     else:
                         preempted_req = self.running.pop()
 

@@ -1900,3 +1900,50 @@ def test_priority_scheduling_preemption_when_out_of_kv():
     assert output.scheduled_cached_reqs.req_ids[0] == request_high.request_id
     assert len(scheduler.waiting) == 1
     assert len(scheduler.running) == 1
+
+def _run_step(scheduler: Scheduler) -> SchedulerOutput:
+    output = scheduler.schedule()
+    req_ids = list(output.num_scheduled_tokens)
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={r: i
+                             for i, r in enumerate(req_ids)},
+            sampled_token_ids=[[100] for _ in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ))
+    return output
+
+
+def test_priority_preempting_an_already_scheduled_request():
+    """A running request preempted after it was scheduled earlier in the same
+    step leaves the step: its tokens go back to the budget and it keeps
+    num_computed_tokens == 0, so its next admission looks up the prefix
+    cache and allocates its blocks again. (0.10.2 left it in the output.)"""
+    # 5 usable blocks of 16 tokens (one is the null block)
+    scheduler = create_scheduler_with_priority(max_num_seqs=4,
+                                               max_num_batched_tokens=256,
+                                               num_blocks=6,
+                                               block_size=16)
+    low, high = create_requests_with_priority(num_requests=2,
+                                              priorities=[5, 0],
+                                              arrival_times=[0.0, 1.0],
+                                              num_tokens=32)
+    scheduler.add_request(low)
+    _run_step(scheduler)  # low prefills: 2 blocks
+    scheduler.add_request(high)
+    _run_step(scheduler)  # low decodes (3rd block), high prefills: 0 free
+    assert scheduler.running == [low, high]
+
+    # low is scheduled first (it needs no new block); high then needs one,
+    # and the victim is low, the lowest priority
+    output = scheduler.schedule()
+    assert low.status == RequestStatus.PREEMPTED
+    assert low in scheduler.waiting
+    assert dict(output.num_scheduled_tokens) == {high.request_id: 1}
+    assert output.total_num_scheduled_tokens == 1
+    assert output.scheduled_cached_reqs.req_ids == [high.request_id]
+    assert low.num_computed_tokens == 0
