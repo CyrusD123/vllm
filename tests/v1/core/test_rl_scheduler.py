@@ -4,6 +4,7 @@
 The checkpoint test runs a Frontier checkpoint when FRONTIER_RL_CHECKPOINT
 points at one (e.g. Frontier rl_runs/chameleon/ppo_pure_e2e_w1/best.pt)."""
 
+import json
 import os
 import random
 
@@ -206,6 +207,77 @@ def test_cache_state_and_free_order_match_scans(monkeypatch):
     # the walk covered every kind of hit, with nonzero eviction distances
     assert {(False, False, False), (True, False, True),
             (True, True, False)} <= kinds, kinds
+
+
+def _run_sessions(monkeypatch, policy: str, skip: bool, log) -> tuple:
+    """Agent-like sessions on a small KV pool, so steps run out of token
+    budget, batch slots and free blocks. Returns every step's scheduled
+    tokens per request, the final histories, and the scheduler."""
+    monkeypatch.setenv("VLLM_RL_SKIP_EXACT", "1" if skip else "0")
+    monkeypatch.setenv("VLLM_RL_LOG", str(log))
+    scheduler = make_scheduler(monkeypatch, policy, num_blocks=90,
+                               max_num_batched_tokens=128, max_num_seqs=4)
+    rng = random.Random(3)
+    sessions = {s: tokens(200 + s, rng.randrange(20, 200)) for s in range(8)}
+    schedule = []
+    calls = 0
+    for _ in range(3000):
+        if calls < 80 and rng.random() < 0.25:
+            s = rng.randrange(8)
+            sessions[s] = (sessions[s] +
+                           tokens(2000 + calls, rng.randrange(5, 200)))[-1200:]
+            scheduler.add_request(
+                make_request(f"c{calls}", list(sessions[s]),
+                             max_tokens=rng.randrange(1, 40),
+                             arrival=float(calls)))
+            calls += 1
+        if not (scheduler.waiting or scheduler.running):
+            continue
+        output = scheduler.schedule()
+        schedule.append(dict(output.num_scheduled_tokens))
+        req_ids = list(output.num_scheduled_tokens)
+        sampled = [[7] if scheduler.requests[r].num_computed_tokens >=
+                   scheduler.requests[r].num_tokens else [] for r in req_ids]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(req_ids=req_ids,
+                              req_id_to_index={
+                                  r: i
+                                  for i, r in enumerate(req_ids)
+                              },
+                              sampled_token_ids=sampled,
+                              logprobs=None,
+                              prompt_logprobs_dict={},
+                              pooler_output=[]))
+    assert calls == 80 and not scheduler.waiting and not scheduler.running
+    scheduler.shutdown()
+    return schedule, dict(scheduler.rl_history), scheduler
+
+
+_SKIP_POLICIES = ["sjf_prefill_tokens_rel30"] + (
+    [os.environ["FRONTIER_RL_CHECKPOINT"]]
+    if os.environ.get("FRONTIER_RL_CHECKPOINT") else [])
+
+
+@pytest.mark.parametrize("policy", _SKIP_POLICIES)
+def test_skipping_steps_that_admit_nothing_is_exact(monkeypatch, tmp_path,
+                                                    policy):
+    base, base_history, base_scheduler = _run_sessions(
+        monkeypatch, policy, False, tmp_path / "base.jsonl")
+    skip, skip_history, skip_scheduler = _run_sessions(
+        monkeypatch, policy, True, tmp_path / "skip.jsonl")
+    # with the skip off, no step predicted empty admitted anything
+    assert base_scheduler._num_skip_errors == 0
+    assert skip_scheduler._num_skip_errors == 0
+    assert skip == base
+    assert skip_history == base_history
+    reasons = [
+        json.loads(line).get("skipped")
+        for line in (tmp_path / "skip.jsonl").read_text().splitlines()
+    ]
+    assert reasons.count("blocked") > 10 and reasons.count("nofit") > 10, (
+        reasons.count("blocked"), reasons.count("nofit"))
+    assert len(reasons) == base_scheduler._num_rankings
 
 
 @pytest.mark.skipif(not os.environ.get("FRONTIER_RL_CHECKPOINT"),

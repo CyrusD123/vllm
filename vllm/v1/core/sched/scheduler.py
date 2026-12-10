@@ -331,7 +331,7 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
-            self._before_schedule_waiting()
+            self._before_schedule_waiting(token_budget)
             while self.waiting and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
                     break
@@ -1174,10 +1174,11 @@ class Scheduler(SchedulerInterface):
     def reset_prefix_cache(self) -> bool:
         return self.kv_cache_manager.reset_prefix_cache()
 
-    def _before_schedule_waiting(self) -> None:
+    def _before_schedule_waiting(self, token_budget: int) -> None:
         """Called before the waiting queue is admitted from, in steps that
-        preempted nothing (the only steps that admit). Subclasses can reorder
-        self.waiting here (vllm/v1/core/sched/rl/scheduler.py)."""
+        preempted nothing (the only steps that admit), with the token budget
+        the running requests left. Subclasses can reorder self.waiting here
+        (vllm/v1/core/sched/rl/scheduler.py)."""
 
     def _after_schedule_waiting(self, admitted: list[Request]) -> None:
         """Called after the waiting queue was admitted from, with the

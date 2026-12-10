@@ -285,6 +285,12 @@ class RLScheduler(Scheduler):
         self._first_token_at: dict[str, float] = {}
         self._preemptions: dict[str, int] = {}
         self._pending: Optional[tuple] = None
+        self._skipped: Optional[tuple] = None
+        self._predicted_empty: Optional[str] = None
+        self._num_skip_errors = 0
+        # skip the policy at steps that admit nothing in any order (exact);
+        # with 0 it runs anyway and the prediction is only checked
+        self._skip_exact = os.environ.get("VLLM_RL_SKIP_EXACT", "1") != "0"
         self._step_started: Optional[float] = None
         self._num_rankings = 0
         log_path = os.environ.get("VLLM_RL_LOG")
@@ -427,15 +433,30 @@ class RLScheduler(Scheduler):
                 [r for r in ordered
                  if not self._preemptions.get(r.request_id)])
 
-    def _before_schedule_waiting(self) -> None:
+    def _before_schedule_waiting(self, token_budget: int) -> None:
         self._pending = None
+        self._skipped = None
+        self._predicted_empty = None
         if not self.waiting:
             return
         start = time.perf_counter()
         now = time.time()
         waiting = self._waiting_in_order()
+        states = [self.cache_state(r) for r in waiting]
+        reason = self._admits_nothing(waiting, states, token_budget)
+        self._predicted_empty = reason
+        if reason is not None and self._skip_exact:
+            # Whatever the ranking, this step admits nothing, and a ranking
+            # that admits nothing is undone (_after_schedule_waiting), so
+            # skipping the policy is exact (Frontier
+            # scripts/rl/decision_anatomy.py skip_exact). Histories update as
+            # for any ranking that admitted nothing.
+            self._skipped = (reason, waiting, time.perf_counter() - start,
+                             now)
+            return
         views = [
-            self.request_view(r, True, self.cache_state(r)) for r in waiting
+            self.request_view(r, True, state)
+            for r, state in zip(waiting, states)
         ]
         view = _SchedulerView(self, now, len(waiting))
         obs = build_observation(views, view, self._observation_config)
@@ -450,6 +471,42 @@ class RLScheduler(Scheduler):
         self._pending = (ranked, previous, views, action,
                          time.perf_counter() - start, now)
 
+    def _admits_nothing(self, waiting: list[Request], states,
+                        token_budget: int) -> Optional[str]:
+        """Why admission from the waiting queue will admit nothing this
+        step in any order, or None if it may admit something.
+
+        blocked: no token budget left, or the batch is at max_num_seqs
+        (Scheduler.schedule's loop condition). nofit: no waiting request's
+        first chunk fits the free KV blocks (KVCacheManager.allocate_slots:
+        new blocks plus the idle blocks its prefix hit takes off the free
+        queue), and admission stops at the first that does not fit."""
+        if (token_budget <= 0
+                or len(self.running) >= self.max_num_running_reqs):
+            return "blocked"
+        if self.connector is not None or self.lora_config is not None:
+            return None
+        free = self.rl_num_free_blocks
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        block = self.rl_block_size
+        for request, (hit, idle, _) in zip(waiting, states):
+            if (request.num_computed_tokens != 0
+                    or request.has_encoder_inputs
+                    or (request.sampling_params is not None and
+                        request.sampling_params.prompt_logprobs is not None)
+                    or request.status != RequestStatus.WAITING
+                    and request.status != RequestStatus.PREEMPTED):
+                return None
+            chunk = request.num_tokens - hit
+            if 0 < threshold < chunk:
+                chunk = threshold
+            chunk = min(chunk, token_budget)
+            need_tokens = min(hit + chunk, self.max_model_len)
+            need = -(-need_tokens // block) - hit // block + idle
+            if need <= free:
+                return None
+        return "nofit"
+
     def _after_schedule_waiting(self, admitted: list[Request]) -> None:
         for request in admitted:
             # a first admission (Frontier FrontierFeatureScheduler)
@@ -457,6 +514,25 @@ class RLScheduler(Scheduler):
                 self._recent_hits.append(
                     (max(request.num_cached_tokens, 0),
                      request.num_prompt_tokens))
+        if self._predicted_empty is not None and admitted:
+            # a step predicted to admit nothing admitted something: with the
+            # skip on, the stale order chose it
+            self._num_skip_errors += 1
+            logger.error(
+                "RLScheduler: predicted %s, but %d request(s) were admitted "
+                "(%d such errors)", self._predicted_empty, len(admitted),
+                self._num_skip_errors)
+        self._predicted_empty = None
+        if self._skipped is not None:
+            reason, waiting, decision_s, now = self._skipped
+            self._skipped = None
+            self._num_rankings += 1
+            if len(waiting) >= MIN_WAITING_TO_RECORD:
+                self._update_history(waiting, [])
+            if self._log is not None:
+                self._write_skip_log(reason, waiting, admitted, decision_s,
+                                     now)
+            return
         if self._pending is None:
             return
         ranked, previous, views, action, decision_s, now = self._pending
@@ -508,6 +584,20 @@ class RLScheduler(Scheduler):
                 "priority": int(p),
             } for v, p in zip(views, action.tolist())],
             "ranked": [r.rl_order for r in ranked],
+            "admitted": [r.rl_order for r in admitted],
+        }) + "\n")
+        if self._num_rankings % 100 == 0:
+            self._log.flush()
+
+    def _write_skip_log(self, reason, waiting, admitted, decision_s,
+                        now) -> None:
+        self._log.write(json.dumps({
+            "time": now,
+            "decision_ms": 1e3 * decision_s,
+            "skipped": reason,
+            "free_blocks": self.rl_num_free_blocks,
+            "num_running": len(self.running),
+            "num_waiting": len(waiting),
             "admitted": [r.rl_order for r in admitted],
         }) + "\n")
         if self._num_rankings % 100 == 0:

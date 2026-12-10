@@ -39,6 +39,9 @@ filler, as the trace has no id for them.
 python3.12 -m venv ~/venv && source ~/venv/bin/activate
 pip install -U pip
 pip install vllm==0.10.2 flashinfer-python==0.3.1 aiohttp pandas
+# FlashInfer JIT-compiles at first start: it needs CUDA 12.8 nvcc and the cuRAND/cuBLAS headers
+# (apt: cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-nvrtc-dev-12-8 libcurand-dev-12-8 libcublas-dev-12-8;
+# without libcurand-dev the server dies on `curand.h: No such file or directory`).
 # 0.10.2 has no upper bound on transformers; 5.x breaks it. Pin the 4.56 line it shipped with.
 pip install "transformers==4.56.1" && pip uninstall -y kernels; pip check
 # 2. This fork's branch (push it, or rsync the checkout) and its RL files
@@ -60,14 +63,18 @@ Do not use `VLLM_USE_PRECOMPILED=1 pip install -e .` without
 
 ### Smoke test (about 10 minutes)
 
+Run everything from outside `~/vllm` (e.g. `~`). vLLM inspects the model in a
+`python -m` subprocess, which puts the current directory first on the import
+path, so started inside the checkout the server dies with `No module named 'vllm._C'`.
+
 ```bash
-cd ~/vllm
+cd ~
 mkdir -p /tmp/smoke
-benchmarks/rl_sessions/serve.sh ~/best.pt /tmp/smoke > /tmp/smoke/server.log 2>&1 &
+~/vllm/benchmarks/rl_sessions/serve.sh ~/best.pt /tmp/smoke > /tmp/smoke/server.log 2>&1 &
 until curl -sf localhost:8000/health > /dev/null; do sleep 10; done   # first start JIT-compiles FlashInfer: minutes
 grep -m1 -E "FlashInfer|FLASHINFER" /tmp/smoke/server.log   # the attention backend
 grep -m1 "RLScheduler: policy" /tmp/smoke/server.log         # policy + 28318 usable KV blocks
-python benchmarks/rl_sessions/replay_sessions.py \
+python ~/vllm/benchmarks/rl_sessions/replay_sessions.py \
     --workload ~/vllm_workloads/tracelab_c10_seed1000000.csv --output-dir /tmp/smoke \
     --think-scale 0.05 --warmup-s 30 --num-scored 40
 # expect num_errors 0, num_token_mismatches 0, prefix_hit_rate ~0.7-0.9,
@@ -85,11 +92,11 @@ run, with the longest at 4 h. One seed of 5 policies × 4 workloads is therefore
 about 35 h.
 
 ```bash
-cd ~/vllm
+cd ~
 POLICIES="fcfs $HOME/best.pt sjf_prefill_tokens sjf_prefill_tokens_age200 sjf_prefill_tokens_rel30" \
 WORKLOADS="tracelab_c10_seed1000000 freeinference_c10_seed1000000" \
-  nohup benchmarks/rl_sessions/run_eval.sh ~/vllm_workloads ~/runs > ~/run_eval.log 2>&1 &
-python benchmarks/rl_sessions/compare.py ~/runs        # any time; add --frontier-requests
+  nohup ~/vllm/benchmarks/rl_sessions/run_eval.sh ~/vllm_workloads ~/runs > ~/run_eval.log 2>&1 &
+python ~/vllm/benchmarks/rl_sessions/compare.py ~/runs        # any time; add --frontier-requests
 ```
 
 `run_eval.sh` starts a fresh server per run (empty prefix cache) and skips
