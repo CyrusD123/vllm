@@ -265,7 +265,10 @@ class Replay:
     async def run(self) -> None:
         import aiohttp
 
-        connector = aiohttp.TCPConnector(limit=0)
+        # a fresh connection per call: reusing a pooled one the server has just
+        # closed for idling (uvicorn's keep-alive timeout) fails the call at
+        # once with ServerDisconnectedError, before the server sees it
+        connector = aiohttp.TCPConnector(limit=0, force_close=True)
         async with aiohttp.ClientSession(
             connector=connector, read_bufsize=1 << 26
         ) as session:
