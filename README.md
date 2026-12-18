@@ -19,6 +19,83 @@ Join us at the [PyTorch Conference, October 22-23](https://events.linuxfoundatio
 
 ---
 
+## This fork: RL scheduling policies from Frontier (branch `rl-scheduler`)
+
+This branch is cut from the **v0.10.2** tag. It runs request-scheduling policies trained in the [Frontier](https://github.com/NetX-lab/Frontier) simulator (our fork's `frontier/rl` stack) inside vLLM's V1 scheduler. It then replays Frontier's closed-loop coding-agent workloads (TraceLab / FreeInference, 8 or 10 agents) against a real A100 80GB with Llama-3.1-8B-Instruct, so simulated and real results can be compared call for call.
+
+**The full runbook is [`benchmarks/rl_sessions/README.md`](benchmarks/rl_sessions/README.md).** In short:
+
+### What was added
+
+| Path | Role |
+|---|---|
+| `vllm/v1/core/sched/rl/scheduler.py` | `RLScheduler`: a priority-mode scheduler that lets a policy re-rank the waiting queue before admission, at the point where Frontier's hook does. It also tracks the prefix-cache state the policy observes. |
+| `vllm/v1/core/sched/rl/policies.py` | The policy named by `VLLM_RL_POLICY`: `fcfs`, `sjf_prefill_tokens[_age<r>][_rel<s>][_cap<s>]`, or a Frontier checkpoint (`*.pt`, argmax decoding). |
+| `vllm/v1/core/sched/rl/frontier/` | Frontier's `features.py`, `observation.py`, `model.py` and `history.py`, vendored with only their imports changed. |
+| `vllm/v1/sample/logits_processor/forced_tokens.py` | Forces each call's output tokens, so decoded KV blocks hash like the agent's next prompt. |
+| `vllm/v1/core/sched/scheduler.py` | Two no-op hooks around waiting admission, plus a fix for 0.10.2's priority preemption. The fix applies when the victim was already scheduled in the same step, and matches upstream #26661. |
+| `benchmarks/rl_sessions/` | `serve.sh` starts the server, configured like Frontier's `a100_llama31_8b` preset. `replay_sessions.py` is the closed-loop client with Frontier's scoring window. `run_eval.sh` loops over policies × workloads. `compare.py` makes the result tables. `install_overlay.py` copies the RL files over a pip install. |
+| `tools/sync_frontier_rl.py` | Re-vendors the Frontier modules (`--check` only diffs them). |
+| `tests/v1/core/test_rl_scheduler.py` | CPU tests for admission order, cache-state tracking, the checkpoint policy and forced tokens. |
+
+### Files it needs from the Frontier repo
+
+This repo does not contain the workloads or the trained policies. From a checkout of our Frontier fork (on its `main` branch):
+
+1. **Workloads.** Export the eval workloads, as CSVs plus a `manifest.json` that holds each workload's scored-call count and warm-up:
+   ```bash
+   # in the Frontier repo
+   .venv/bin/python scripts/rl/export_vllm_workloads.py \
+       --config rl_runs/chameleon/ppo_pure_e2e_w1/config.yaml \
+       --output-dir data/vllm_workloads --seeds 1000000 1000001 1000002
+   ```
+   Each `<workload>_seed<seed>.csv` (for example `tracelab_c10_seed1000000.csv`) is exactly the trace Frontier simulates for that workload and seed. It holds every call's prompt and output lengths, prefix-cache block ids and think time. The traces themselves are built by Frontier's `frontier/trace_prep`; see Frontier's README.
+2. **A checkpoint.** The best policy is `rl_runs/chameleon/ppo_pure_e2e_w1/best.pt`, committed in Frontier. Any `best.pt` / `latest.pt` from `frontier.rl.train` works.
+3. **Optional:** `rl_runs/chameleon/final_eval18/requests.csv.gz`, the simulated results, for `compare.py --frontier-requests`.
+4. **Feature code.** If you change `frontier/rl/{features,observation,model,history}.py` in Frontier, re-sync them here:
+   ```bash
+   python tools/sync_frontier_rl.py --frontier ../Frontier
+   ```
+
+### Running
+
+```bash
+# 1. Environment (Python 3.12, CUDA 12.8 nvcc for FlashInfer's JIT; details in the runbook)
+python3.12 -m venv ~/venv && source ~/venv/bin/activate
+pip install vllm==0.10.2 flashinfer-python==0.3.1 aiohttp pandas "transformers==4.56.1"
+pip uninstall -y kernels
+git clone -b rl-scheduler https://github.com/CyrusD123/vllm.git ~/vllm
+python ~/vllm/benchmarks/rl_sessions/install_overlay.py   # pure Python: no build
+huggingface-cli download meta-llama/Llama-3.1-8B-Instruct  # gated: huggingface-cli login first
+
+# 2. Copy the workloads and checkpoint from Frontier (above) to the GPU node
+rsync -a Frontier/data/vllm_workloads Frontier/rl_runs/chameleon/ppo_pure_e2e_w1/best.pt node:~/
+
+# 3. Run from outside ~/vllm, or the source tree shadows the installed package
+cd ~
+POLICIES="fcfs $HOME/best.pt sjf_prefill_tokens sjf_prefill_tokens_age200 sjf_prefill_tokens_rel30" \
+WORKLOADS="tracelab_c10_seed1000000 freeinference_c10_seed1000000" \
+  nohup ~/vllm/benchmarks/rl_sessions/run_eval.sh ~/vllm_workloads ~/runs > ~/run_eval.log 2>&1 &
+python ~/vllm/benchmarks/rl_sessions/compare.py ~/runs [--frontier-requests requests.csv.gz]
+```
+
+To start the server by hand, run `benchmarks/rl_sessions/serve.sh <policy> <log dir>`. Then run `replay_sessions.py --workload <csv> --output-dir <dir> --warmup-s 600 --num-scored <n>`, taking `num_scored` and `warmup_s` from `manifest.json`. The runbook also has a 10-minute smoke test (`--think-scale 0.05`).
+
+- **Run length:** each run takes as long as the simulated episode, about 1.5–2 h and up to 4 h. `run_eval.sh` starts a fresh server per run (empty prefix cache), and it skips runs that already have a `summary.json`.
+- **Outputs:** each run writes `calls.csv`, `summary.json`, `server.log` and `decisions.jsonl` to `<out>/<workload>/<policy>/`.
+
+**Settings that must match Frontier** are set by `serve.sh`; keep them if you launch the server yourself:
+
+- `VLLM_ATTENTION_BACKEND=FLASHINFER`, because Frontier's profile was measured with FlashInfer.
+- `--max-num-batched-tokens 2048 --max-num-seqs 256 --max-model-len 131072`.
+- `--enable-prefix-caching --scheduling-policy priority`.
+- `--num-gpu-blocks-override 28319`: Frontier's 28,318 usable blocks, plus vLLM's null block. `RLScheduler` refuses to start if the usable count differs from `VLLM_RL_EXPECT_USABLE_BLOCKS`.
+- Async scheduling stays off, which is the 0.10.2 default.
+
+Why we stay on 0.10.2 rather than a newer release is explained at the end of the runbook.
+
+---
+
 *Latest News* 🔥
 
 - [2025/08] We hosted [vLLM Shenzhen Meetup](https://mp.weixin.qq.com/s/k8ZBO1u2_2odgiKWH_GVTQ) focusing on the ecosystem around vLLM! Please find the meetup slides [here](https://drive.google.com/drive/folders/1Ua2SVKVSu-wp5vou_6ElraDt2bnKhiEA).
